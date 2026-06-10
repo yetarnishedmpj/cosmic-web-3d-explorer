@@ -105,6 +105,7 @@ const state = {
   lastPickTime: 0,
   wayfinderIndex: -1,
   wayfinderMarker: null,
+  hoverMarker: null,
   cameraTween: null,
 };
 
@@ -122,6 +123,7 @@ const ramps = {
 
 scene.add(new THREE.HemisphereLight(0xbfdcff, 0x04060b, 0.58));
 state.wayfinderMarker = createWayfinderMarker();
+state.hoverMarker = createHoverMarker();
 
 createBackdrop();
 wireUi();
@@ -166,6 +168,32 @@ function createBackdrop() {
   });
 
   scene.add(new THREE.Points(geometry, material));
+}
+
+function createHoverMarker() {
+  const group = new THREE.Group();
+  const core = new THREE.Mesh(
+    new THREE.SphereGeometry(0.8, 18, 18),
+    new THREE.MeshBasicMaterial({ color: 0xffffff }),
+  );
+  const halo = new THREE.Mesh(
+    new THREE.SphereGeometry(1.5, 18, 18),
+    new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.25,
+      depthWrite: false,
+    }),
+  );
+
+  group.add(core);
+  group.add(halo);
+  group.visible = false;
+  group.userData.core = core;
+  group.userData.halo = halo;
+  group.userData.baseScale = 8;
+  scene.add(group);
+  return group;
 }
 
 function createWayfinderMarker() {
@@ -399,6 +427,9 @@ function configureUiFromDataset(meta) {
   camera.updateProjectionMatrix();
   scene.fog.density = THREE.MathUtils.clamp(0.82 / state.datasetRadius, 0.00025, 0.0011);
   state.wayfinderMarker.userData.baseScale = THREE.MathUtils.clamp(state.datasetRadius * 0.012, 9, 24);
+  if (state.hoverMarker) {
+    state.hoverMarker.userData.baseScale = THREE.MathUtils.clamp(state.datasetRadius * 0.012, 9, 24) * 0.6;
+  }
   UI.finderStatus.textContent =
     `Search by SDSS designation. Example: ${state.data.names[Math.floor(state.data.count * 0.37)]}`;
 
@@ -689,6 +720,18 @@ function animateWayfinder(now) {
   marker.userData.halo.material.opacity = 0.12 + 0.08 * (0.5 + 0.5 * Math.sin(now * 0.006));
 }
 
+function animateHoverMarker(now) {
+  const marker = state.hoverMarker;
+  if (!marker || !marker.visible) {
+    return;
+  }
+
+  const pulse = 1 + 0.1 * Math.sin(now * 0.01);
+  const baseScale = marker.userData.baseScale;
+  marker.scale.setScalar(baseScale * pulse);
+  marker.userData.halo.material.opacity = 0.15 + 0.1 * Math.sin(now * 0.015);
+}
+
 function getGalaxyPosition(index) {
   const offset = index * 3;
   return new THREE.Vector3(
@@ -731,6 +774,7 @@ function animate() {
   }
 
   animateWayfinder(now);
+  animateHoverMarker(now);
 
   UI.cameraRadius.textContent = `${formatNumber(camera.position.length(), 0)} Mpc`;
   renderer.render(scene, camera);
@@ -799,12 +843,21 @@ function showHoverCard(index, mode = "hover") {
 
   positionHoverCard(mode, state.pointerClientX, state.pointerClientY);
   UI.hoverCard.classList.remove("is-hidden");
+
+  if (state.hoverMarker) {
+    state.hoverMarker.position.copy(getGalaxyPosition(index));
+    state.hoverMarker.visible = true;
+  }
 }
 
 function hideHoverCard() {
   state.hoveredGalaxyIndex = -1;
   UI.hoverCard.classList.remove("hover-card--docked");
   UI.hoverCard.classList.add("is-hidden");
+
+  if (state.hoverMarker) {
+    state.hoverMarker.visible = false;
+  }
 }
 
 function positionHoverCard(mode, clientX, clientY) {
