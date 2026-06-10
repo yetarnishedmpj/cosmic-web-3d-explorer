@@ -20,6 +20,8 @@ const UI = {
   opacityValue: document.querySelector("#opacityValue"),
   speed: document.querySelector("#speed"),
   speedValue: document.querySelector("#speedValue"),
+  pointLimit: document.querySelector("#pointLimit"),
+  pointLimitValue: document.querySelector("#pointLimitValue"),
   datasetCount: document.querySelector("#datasetCount"),
   visibleCount: document.querySelector("#visibleCount"),
   depthRange: document.querySelector("#depthRange"),
@@ -87,6 +89,7 @@ const state = {
   pointSize: 2.5,
   opacity: 0.72,
   speed: 90,
+  pointLimit: 150000,
   datasetRadius: 500,
   data: null,
   pointCloud: null,
@@ -248,6 +251,12 @@ function wireUi() {
     UI.speedValue.textContent = `${Math.round(state.speed)} Mpc/s`;
   });
 
+  UI.pointLimit.addEventListener("input", (event) => {
+    state.pointLimit = Number(event.target.value);
+    UI.pointLimitValue.textContent = formatNumber(state.pointLimit);
+    updatePointCloud();
+  });
+
   flightControls.addEventListener("lock", () => {
     document.body.classList.remove("is-entering-flight");
     orbitControls.enabled = false;
@@ -318,106 +327,38 @@ async function loadDataset() {
     }
 
     const payload = await response.json();
-    state.data = hydrateDataset(payload);
-    configureUiFromDataset(state.data.meta);
-    buildPointCloud();
-    resetCamera();
+    
+    UI.statusLine.textContent = "Processing dataset in background...";
 
-    UI.statusLine.textContent = isTouchDevice
-      ? `Loaded ${formatNumber(state.data.count)} galaxies. Drag to orbit and pinch to zoom.`
-      : `Loaded ${formatNumber(state.data.count)} galaxies. Orbit first, then launch flight mode.`;
+    const worker = new Worker(new URL('./data.worker.js', import.meta.url), { type: 'module' });
+    worker.postMessage({ type: "HYDRATE", payload });
+
+    worker.onmessage = (event) => {
+      if (event.data.type === "HYDRATE_DONE") {
+        const data = event.data.data;
+        data.exactNameIndex = new Map(data.exactNameIndex);
+        state.data = data;
+        configureUiFromDataset(state.data.meta);
+        buildPointCloud();
+        resetCamera();
+
+        UI.statusLine.textContent = isTouchDevice
+          ? `Loaded ${formatNumber(state.data.count)} galaxies. Drag to orbit and pinch to zoom.`
+          : `Loaded ${formatNumber(state.data.count)} galaxies. Orbit first, then launch flight mode.`;
+      }
+    };
+
+    worker.onerror = (error) => {
+      UI.statusLine.textContent = "Failed to process galaxy dataset.";
+      console.error("Worker error:", error);
+    };
+
   } catch (error) {
     UI.statusLine.textContent = "The galaxy dataset is missing. Run npm run fetch:data first.";
     console.error(error);
   }
 }
 
-function hydrateDataset(payload) {
-  const count = payload.points.length;
-  const positions = new Float32Array(count * 3);
-  const redshift = new Float32Array(count);
-  const magnitude = new Float32Array(count);
-  const density = new Float32Array(count);
-  const ra = new Float32Array(count);
-  const dec = new Float32Array(count);
-  const distance = new Float32Array(count);
-  const names = new Array(count);
-  const normalizedNames = new Array(count);
-  const exactNameIndex = new Map();
-
-  for (let index = 0; index < count; index += 1) {
-    const point = payload.points[index];
-    const offset = index * 3;
-
-    positions[offset] = point[0];
-    positions[offset + 1] = point[1];
-    positions[offset + 2] = point[2];
-    redshift[index] = point[3];
-    magnitude[index] = point[4];
-    density[index] = point[5];
-    ra[index] = point[6] ?? 0;
-    dec[index] = point[7] ?? 0;
-    distance[index] = point[8] ?? Math.hypot(point[0], point[1], point[2]);
-
-    const name = formatSdssName(ra[index], dec[index]);
-    const normalizedName = normalizeSearchTerm(name);
-    names[index] = name;
-    normalizedNames[index] = normalizedName;
-
-    if (!exactNameIndex.has(normalizedName)) {
-      exactNameIndex.set(normalizedName, index);
-    }
-  }
-
-  const data = {
-    meta: payload.meta,
-    positions,
-    redshift,
-    magnitude,
-    density,
-    ra,
-    dec,
-    distance,
-    names,
-    normalizedNames,
-    exactNameIndex,
-    count,
-    colorBuffers: null,
-  };
-
-  data.colorBuffers = buildColorBuffers(data);
-  return data;
-}
-
-function buildColorBuffers(data) {
-  const colorBuffers = {
-    density: new Float32Array(data.count * 3),
-    redshift: new Float32Array(data.count * 3),
-    magnitude: new Float32Array(data.count * 3),
-  };
-
-  fillColorBuffer(colorBuffers.density, ramps.density, data.density);
-  fillColorBuffer(colorBuffers.redshift, ramps.redshift, data.redshift, data.meta.redshiftRange);
-  fillColorBuffer(colorBuffers.magnitude, ramps.magnitude, data.magnitude, data.meta.magnitudeRange, true);
-
-  return colorBuffers;
-}
-
-function fillColorBuffer(target, ramp, values, range = null, invert = false) {
-  for (let index = 0; index < values.length; index += 1) {
-    const offset = index * 3;
-    let t = range ? normalize(values[index], range[0], range[1]) : values[index];
-
-    if (invert) {
-      t = 1 - t;
-    }
-
-    sampleColorRamp(ramp, t, scratchColor);
-    target[offset] = scratchColor.r;
-    target[offset + 1] = scratchColor.g;
-    target[offset + 2] = scratchColor.b;
-  }
-}
 
 function configureUiFromDataset(meta) {
   const [minZ, maxZ] = meta.redshiftRange;
@@ -434,6 +375,11 @@ function configureUiFromDataset(meta) {
   UI.maxRedshift.min = minZ.toString();
   UI.maxRedshift.max = maxZ.toString();
   UI.maxRedshift.value = maxZ.toString();
+
+  UI.pointLimit.max = meta.count.toString();
+  UI.pointLimit.value = meta.count.toString();
+  state.pointLimit = meta.count;
+  UI.pointLimitValue.textContent = "Max";
 
   UI.releaseBadge.textContent = meta.release;
   UI.datasetCount.textContent = formatNumber(meta.count);
@@ -514,6 +460,10 @@ function updatePointCloud() {
   let visibleCount = 0;
 
   for (let index = 0; index < count; index += 1) {
+    if (visibleCount >= state.pointLimit) {
+      break;
+    }
+
     const z = redshift[index];
 
     if (z < minZ || z > maxZ) {

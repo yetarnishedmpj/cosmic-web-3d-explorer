@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from collections import Counter
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
+from scipy.spatial import cKDTree
 
 SPEED_OF_LIGHT_KM_S = 299792.458
 DEFAULT_RELEASE = "dr19"
@@ -33,11 +35,25 @@ WHERE class = 'GALAXY'
 
 
 def fetch_table(endpoint: str, query: str, timeout: int) -> pd.DataFrame:
-    response = requests.get(endpoint, params={"cmd": query, "format": "csv"}, timeout=timeout)
-    response.raise_for_status()
-
-    buffer = StringIO(response.text)
-    frame = pd.read_csv(buffer, comment="#")
+    cache_dir = Path(".cache")
+    cache_dir.mkdir(exist_ok=True)
+    
+    query_hash = hashlib.md5(query.encode("utf-8")).hexdigest()
+    cache_file = cache_dir / f"sdss_{query_hash}.csv"
+    
+    if cache_file.exists():
+        print(f"Loading cached response from {cache_file}")
+        frame = pd.read_csv(cache_file, comment="#")
+    else:
+        print("Fetching data from SDSS endpoint...")
+        response = requests.get(endpoint, params={"cmd": query, "format": "csv"}, timeout=timeout)
+        response.raise_for_status()
+        
+        with cache_file.open("w", encoding="utf-8") as f:
+            f.write(response.text)
+            
+        buffer = StringIO(response.text)
+        frame = pd.read_csv(buffer, comment="#")
 
     required_columns = {"ra", "dec", "z", "modelMag_r"}
     if not required_columns.issubset(frame.columns):
@@ -71,22 +87,11 @@ def redshift_to_comoving_distance(z_values: np.ndarray, lookup: tuple[np.ndarray
 
 
 def compute_density_scores(points: np.ndarray, voxel_size_mpc: float) -> np.ndarray:
-    minimum = points.min(axis=0)
-    voxel_indices = np.floor((points - minimum) / voxel_size_mpc).astype(int)
+    tree = cKDTree(points)
+    # Using 1.5 * voxel_size_mpc to approximate the previous 3x3x3 voxel neighborhood
+    counts = tree.query_ball_point(points, r=voxel_size_mpc * 1.5, return_length=True)
 
-    keys = [tuple(index) for index in voxel_indices]
-    counts = Counter(keys)
-    neighbor_totals: dict[tuple[int, int, int], int] = {}
-
-    for key in counts:
-        total = 0
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for dz in (-1, 0, 1):
-                    total += counts.get((key[0] + dx, key[1] + dy, key[2] + dz), 0)
-        neighbor_totals[key] = total
-
-    density = np.array([neighbor_totals[key] for key in keys], dtype=np.float32)
+    density = np.array(counts, dtype=np.float32)
     density = np.log1p(density)
 
     density_min = density.min()
